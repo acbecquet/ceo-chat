@@ -68,6 +68,12 @@ export class Broker {
   private readonly log: (msg: string) => void;
   private ctx: SessionCtx | null = null;
   private projectDir = '';
+  // Text a prior inject left UNSUBMITTED in this pane's composer (a swallowed Enter, or
+  // a steer re-run aborted before it submitted). The NEXT inject passes it to fmSend so
+  // idempotence recognizes + clears OUR own stuck text before typing - never piling a
+  // superseding steer prompt on top of the previous one (the duplication fix). Null once
+  // a submit is verified.
+  private pendingInject: string | null = null;
   private mock: MockMinimax | null = null;
   private voice: LocalVoice | null = null;
   private readonly forceMock: boolean;
@@ -196,7 +202,14 @@ export class Broker {
         });
         if (dismissed) opts.onNotice?.(`Auto-dismissed ${dismissed.detail} before sending.`);
         baselineTs = new Date().toISOString();
-        await fmSend(text, { target, log: this.log });
+        // Carry forward whatever a prior (superseded/swallowed) inject may have left in
+        // the composer, and assume THIS text may not submit either - cleared to null
+        // only once fmSend verifies the box emptied. So a superseding steer re-run
+        // clears the earlier combined prompt instead of typing on top of it.
+        const priorPending = this.pendingInject;
+        this.pendingInject = text;
+        await fmSend(text, { target, log: this.log, pending: priorPending ?? undefined });
+        this.pendingInject = null;
       },
       // Anchor the reply to the transcript that recorded OUR prompt (multi-session safe)
       // and stream its says as speakable units.

@@ -812,6 +812,53 @@ well-formed prompt, before it reaches the agent. Pipeline below `Broker.send` is
   second utterance waits for a slow first). A
   `--live` leg reports Gemini cleanup quality as PENDING (never red) without a key.
 
+## Phase 12.1 - steer-injection duplication (the successor to PR #15, CONFIRMED live)
+PR #15 (Phase 11) fixed steer-frame COMPOSITION - `buildSteerPrompt` emits base + exactly
+ONE frame. But the captain's live 2026-07-26 call still saw a single agent message carrying
+the combined steer prompt FOUR times concatenated (two copies of base+frame[c1], then two of
+base+frame[c1;c2;c3]). Each copy was internally correct, so the bug was NOT in composition -
+it was in the INJECTION/COMPOSER layer (`src/session/session.ts#verifiedSubmit`), reproduced
+byte-exactly with a mock pane.
+- **Two coupled defects.** (1) **Retype-on-retry** - a swallowed Enter leaves the typed
+  text in the composer, but the ceo-chat-level retry RE-TYPED the whole line (fm-send.sh
+  itself is already Enter-only-retry; the wrapper stacked a retype on top) -> the two-copies-
+  PER-ROUND. (2) **No idempotent clear before a superseding inject** - `clearComposer`
+  (C-u + Escape) is unreliable in the storm (while claude streams, Escape INTERRUPTS the
+  agent instead of clearing; a long wrapped prompt survives C-u) and cleared BLINDLY, so a
+  steer re-run typed its combined prompt ON TOP of the prior, still-unsubmitted one -> the
+  two-rounds-CONCATENATED. `runStreamingPipeline` (pipeline.ts) awaits `inject` with NO abort
+  check, so a superseded turn's inject still fully types its prompt and leaves it stuck for
+  the next round to pile onto.
+- **The fix - two injection invariants in `verifiedSubmit` (mirrors fm-send's contract):**
+  1. **Idempotence.** `reconcileComposer` runs BEFORE typing: reads the composer with the
+     dim-ghost/border-aware reader; if it holds OUR own stuck text (matches `pending` = the
+     Broker's last-injected line for this session, or a partial of the line we're about to
+     type) it clears + verifies, then types; if it holds text we did NOT write (a human
+     mid-typing) it DEFERS (bounded) and gives up loudly - NEVER clobbers human input.
+  2. **Enter-only retry.** A swallowed Enter is recovered by pressing Enter AGAIN
+     (`submitEnter`), never by retyping - retyping is what duplicated the message.
+- **Dim-ghost/border-aware reader ported into TS** (`stripDimGhost`/`composerContent`/
+  `readComposerContent`/`composerMatchesLine`), mirroring firstmate's
+  `bin/fm-tmux-lib.sh` `fm_tmux_strip_ghost` + `fm_tmux_composer_state`: capture ONLY the
+  cursor row WITH styling (`capture-pane -e`), drop dim/faint (SGR 2) ghost runs and box
+  borders, so a claude ghost SUGGESTION reads as an EMPTY box (not pending human input) and
+  a truecolour payload's "2" is never mistaken for dim. This is the reader idempotence uses
+  to tell "our stuck text" / "empty" / "human text" apart.
+- **`pending` is tracked in the Broker** (`Broker.pendingInject`, per session): set to the
+  text just before each `fmSend` and cleared to null only once the submit VERIFIES the box
+  emptied - so a swallowed/superseded inject carries its stuck text forward and the next
+  inject clears it. All steer re-runs (phone/web/SMS) route through
+  `TurnRunner.run -> Driver.send -> Broker.send -> fmSend`, so this ONE fix covers every
+  transport.
+- **`VerifiedSubmitDeps` changed shape** (`sendOnce`/`holdsText` -> `typeAndSubmit`/
+  `submitEnter`/`readComposer`) - a retype is no longer even expressible at the retry.
+- **Validation:** `npm run validate` leg `regression - steer inject is idempotent +
+  Enter-only (no duplication)` drives a mock pane through the exact repro (inject c1-combined;
+  supersede with c1;c2;c3-combined before it submits; flaky-Enter retry) and asserts the
+  finally-submitted message is EXACTLY the final combined prompt - base once, only the final
+  frame - plus the ghost/border reader units and the human-defer (never-clobber) guard. It is
+  RED under a regression of EITHER invariant. Real tmux Escape/clear timing is captain-gated.
+
 ## Validation / shipping
 - Validate and ship via **no-mistakes** (`/no-mistakes`); never push to `main` or self-merge.
 - **CI:** `.github/workflows/validate.yml` runs `npm ci` + `npm run typecheck` +
