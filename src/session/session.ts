@@ -378,9 +378,9 @@ export function stripDimGhost(styled: string): string {
 // (only ❯ or >, anchored at row start - '#'/'$'/'%' are prompt TEXT, not glyphs, so
 // "check PR #15" is never truncated at the '#'); its post-glyph text joined with the
 // continuation rows below it (a wrapped prompt) is the content. Rows above the glyph
-// row are conversation, not composer. '' for a blank/bare/busy composer - the signal
+// row are conversation, not composer. '' for a blank/bare composer - the signal
 // that the box is safe to type into. No glyph row (a dialog/odd pane) -> the whole
-// stripped capture. Pure.
+// stripped capture, '' when that capture is just claude's busy footer. Pure.
 export function composerContent(styled: string): string {
   const rows = styled.split('\n').map((row) => {
     const s = stripDimGhost(row).replace(/[│┃]/g, ' ');
@@ -392,9 +392,13 @@ export function composerContent(styled: string): string {
     const m = rows[i]!.match(/^\s*[❯>]\s?(.*)$/);
     if (m) { glyphRow = i; head = m[1]!; }
   }
-  const joined = glyphRow >= 0 ? [head, ...rows.slice(glyphRow + 1)].join(' ') : rows.join(' ');
-  const s = joined.replace(/\s+/g, ' ').trim();
-  // A busy footer landing in the capture is not pending input.
+  if (glyphRow >= 0) {
+    // Post-glyph text is genuine composer input - a prompt that itself mentions
+    // "working..." or "esc to interrupt" is never mistaken for the busy footer.
+    return [head, ...rows.slice(glyphRow + 1)].join(' ').replace(/\s+/g, ' ').trim();
+  }
+  const s = rows.join(' ').replace(/\s+/g, ' ').trim();
+  // A glyph-less capture may BE claude's busy footer - that is not pending input.
   if (/esc (?:to )?interrupt|Working\.\.\./i.test(s)) return '';
   return s;
 }

@@ -1178,6 +1178,16 @@ await reporter.leg('regression - steer inject is idempotent + Enter-only (no dup
   t.ok(composerMatchesLine(composerContent(`│ ❯ ${symbolic} │`), symbolic), 'and it matches its own injected line');
   t.eq(composerContent('│ ❯ ends in 100% │'), 'ends in 100%', 'a line ENDING in a symbol is not read as an empty composer');
 
+  // A busy FOOTER is a distinct glyph-less pane line, never text extracted from inside
+  // the composer box: a typed prompt that itself mentions "working..." or "esc to
+  // interrupt" is real input and reads back FULL (blanking it would false-positive
+  // cleared() and lose the correction). Only the glyph-less footer capture blanks.
+  const busyish = 'why is it still working... press esc to interrupt it';
+  t.eq(composerContent(`│ ❯ ${busyish} │`), busyish, "a prompt mentioning 'working...'/'esc to interrupt' reads back full, not as a busy footer");
+  t.ok(composerMatchesLine(composerContent(`│ ❯ ${busyish} │`), busyish), 'and it matches its own injected line (cleared() cannot false-positive)');
+  t.eq(composerContent('✻ Thinking… (esc to interrupt)'), '', 'the actual glyph-less busy footer still reads empty');
+  t.eq(composerContent('· Working... on it'), '', 'a glyph-less Working... spinner row still reads empty');
+
   // Multi-row capture: a wrapped prompt joins its glyph (head) row with the continuation
   // rows below it; conversation rows above the box - even ones starting with '>' - are
   // never composer content, and an empty box under conversation still reads empty.
@@ -1305,6 +1315,16 @@ await reporter.leg('regression - steer inject is idempotent + Enter-only (no dup
   t.ok(rShort.ok, "our own stuck 'no' is recognized, cleared, and the inject submits");
   t.eq(ownShortPane.submitted.length, 1, 'exactly one short confirmation submitted');
   t.eq(ownShortPane.submitted[0], 'no', "the submitted message is exactly 'no' (no concatenation)");
+
+  // A stuck prompt whose TEXT mentions the busy-footer phrases still reads as pending,
+  // so its swallowed Enter is recovered by the Enter-only retry (blanking it as a
+  // footer would false-positive cleared() and silently lose the line).
+  const busyPane = makePane();
+  busyPane.setSwallow(1);
+  const rBusy = await verifiedSubmit(busyish, depsFor(busyPane), { pollTries: 2, pollMs: 1 });
+  t.ok(rBusy.ok && rBusy.retried, 'a swallowed Enter on a busy-phrase prompt is seen as still-holds and retried');
+  t.eq(busyPane.submitted.length, 1, 'the busy-phrase prompt actually submitted');
+  t.eq(busyPane.submitted[0], busyish, 'submitted exactly once, unmodified');
 
   // D5 fallback: if clear physically won't work (an unclearable composer), the inject
   // still PROCEEDS and submits so the correction is never lost - it must not hang/throw.
