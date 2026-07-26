@@ -1278,6 +1278,34 @@ await reporter.leg('regression - steer inject is idempotent + Enter-only (no dup
   t.eq(humanPane.submitted.length, 0, 'never submitted over the human text');
   t.ok(humanPane.buffer.includes('hey what are you doing'), 'the human text is left intact');
 
+  // Short-line ownership (the raw yes/no confirmations the D4 guard-send path injects):
+  // a line under 16 chars must match the composer EXACTLY - a human line that merely
+  // contains or starts with the word is FOREIGN (deferred, never cleared/submitted over).
+  t.ok(!composerMatchesLine('not sure yet', 'no'), "human 'not sure yet' is not our 'no' (no substring match)");
+  t.ok(!composerMatchesLine('yes we should wait', 'yes'), "human 'yes we should wait' is not our 'yes' (no prefix match)");
+  t.ok(composerMatchesLine('no', 'no'), "a composer holding exactly 'no' IS our short line");
+  for (const [human, short] of [['not sure yet', 'no'], ['yes we should wait', 'yes']] as const) {
+    const shortPane = makePane();
+    shortPane.type(human); // a human typed this, not us
+    let shortDeferred = false;
+    try {
+      await verifiedSubmit(short, depsFor(shortPane),
+        { pollTries: 2, pollMs: 1, pending: short, deferTries: 2, deferMs: 1 });
+    } catch { shortDeferred = true; }
+    t.ok(shortDeferred, `a short '${short}' inject defers on human '${human}', never clobbers`);
+    t.eq(shortPane.submitted.length, 0, `never submitted over the human '${human}'`);
+    t.ok(shortPane.buffer.includes(human), `the human '${human}' survives intact`);
+  }
+  // ...while a composer holding EXACTLY our own stuck short confirmation is recognized
+  // as ours, cleared, and the new inject submits clean.
+  const ownShortPane = makePane();
+  ownShortPane.type('no');
+  const rShort = await verifiedSubmit('no', depsFor(ownShortPane),
+    { pollTries: 2, pollMs: 1, pending: 'no' });
+  t.ok(rShort.ok, "our own stuck 'no' is recognized, cleared, and the inject submits");
+  t.eq(ownShortPane.submitted.length, 1, 'exactly one short confirmation submitted');
+  t.eq(ownShortPane.submitted[0], 'no', "the submitted message is exactly 'no' (no concatenation)");
+
   // D5 fallback: if clear physically won't work (an unclearable composer), the inject
   // still PROCEEDS and submits so the correction is never lost - it must not hang/throw.
   const stuckPane = makePane(false); // clear is a no-op

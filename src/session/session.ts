@@ -399,13 +399,20 @@ export function composerContent(styled: string): string {
   return s;
 }
 
-// Does the composer's plain content correspond to `line` we injected? Head match on the
-// normalized first chars - the reader joins a wrapped prompt's head row with its
-// continuation rows, so the injected line's head is always present in the content.
+// Does the composer's plain content correspond to `line` we injected? A line of >= 16
+// normalized chars matches on its first-16-char head (a discriminating prefix - the
+// reader joins a wrapped prompt's head row with its continuation rows, so the head is
+// always present in the content). A SHORTER line (the raw yes/no/ok confirmations the
+// D4 guard-send path injects) must EQUAL the content exactly: a substring test would
+// claim human text that merely contains the word ("not sure yet" contains "no"), and
+// the reconcile path would clear it - prefer a false-FOREIGN (harmless defer) over a
+// false-OURS (clobbered human text).
 export function composerMatchesLine(content: string, line: string): boolean {
-  const head = line.replace(/\s+/g, ' ').trim().slice(0, 16);
-  if (!head) return false;
-  return content.replace(/\s+/g, ' ').includes(head);
+  const norm = line.replace(/\s+/g, ' ').trim();
+  if (!norm) return false;
+  const c = content.replace(/\s+/g, ' ').trim();
+  if (norm.length < 16) return c === norm;
+  return c.includes(norm.slice(0, 16));
 }
 
 // Read the live composer's plain content (dim-ghost/border-aware). Captures the styled

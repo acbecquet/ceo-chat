@@ -850,6 +850,12 @@ byte-exactly with a mock pane.
   payload's "2" is never mistaken for dim, and conversation rows above the box are never
   composer content. This is the reader idempotence uses to tell "our stuck text" /
   "empty" / "human text" apart.
+  `composerMatchesLine` needs STRONG evidence for a SHORT line: a line of >= 16
+  normalized chars matches on its first-16-char head (a wrapped prompt's head is always
+  in the joined content), but a shorter line - the raw yes/no/ok confirmations the D4
+  guard-send path injects - must EQUAL the composer content exactly; a substring test
+  would claim human text merely containing the word ("not sure yet" contains "no") and
+  the reconcile path would clear it. False-FOREIGN (defer) over false-OURS (clobber).
 - **`pending` is tracked in the Broker** (`Broker.pendingInject`, per session): set to the
   text just before each `fmSend` and cleared to null only once the submit VERIFIES the box
   emptied - so a swallowed/superseded inject carries its stuck text forward and the next
@@ -862,7 +868,9 @@ byte-exactly with a mock pane.
   Enter-only (no duplication)` drives a mock pane through the exact repro (inject c1-combined;
   supersede with c1;c2;c3-combined before it submits; flaky-Enter retry) and asserts the
   finally-submitted message is EXACTLY the final combined prompt - base once, only the final
-  frame - plus the ghost/border reader units and the human-defer (never-clobber) guard. It is
+  frame - plus the ghost/border reader units and the human-defer (never-clobber) guard,
+  incl. the short-confirmation ownership cases (a 'no' inject defers on human 'not sure
+  yet'; an exactly-'no' composer is ours and submits clean). It is
   RED under a regression of EITHER invariant. Real tmux Escape/clear timing is captain-gated.
 
 ## Validation / shipping
