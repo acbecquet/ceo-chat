@@ -42,9 +42,10 @@ streaming TTS. Decision-ready plan:
 ## firstmate injection gotchas (CONFIRMED, claude CLI v2.1.x)
 - `fm-send.sh` gives **false-negative exit codes** ("Enter swallowed; text left in
   composer") even when the submit lands and the agent replies. **Verify via
-  composer-cleared / a new transcript turn, NOT fm-send's exit code.** Never blind-retry: a
-  swallowed Enter leaves text in the composer, so clear it before any re-send to avoid
-  double-submission. (Worth an upstream firstmate `FM_COMPOSER_IDLE_RE` tune for claude 2.1.x.)
+  composer-cleared / a new transcript turn, NOT fm-send's exit code.** Never retry by
+  RETYPING: a swallowed Enter leaves the text in the composer, so recover by pressing
+  Enter again - retyping duplicates the message (Phase 12.1's Enter-only invariant).
+  (Worth an upstream firstmate `FM_COMPOSER_IDLE_RE` tune for claude 2.1.x.)
 - `claude --dangerously-skip-permissions` does **not** skip the one-time "trust this folder"
   dialog for a fresh cwd — accept it in-band (Enter on "Yes, I trust") or the harness never
   reaches the composer / writes no transcript.
@@ -91,7 +92,8 @@ streaming TTS. Decision-ready plan:
   reference the harness asserts; `--live`/product use anthropic-api or claude-cli.
 - **Reply latch / fm-send / tail are injectable** so regressions test them deterministically:
   `transcript/reply.ts#waitForReply` (readSays/isIdle/now/sleep injected),
-  `session/session.ts#verifiedSubmit` (sendOnce/holdsText/clear/sleep injected).
+  `session/session.ts#verifiedSubmit` (typeAndSubmit/submitEnter/readComposer/clear/
+  sleep injected - the Phase 12.1 shape).
 - **Broker safety:** owns a dedicated `ceo-chat` tmux session in a temp cwd, refuses to
   start if one exists, tears down on SIGINT/SIGTERM. `--mock`/`CEOCHAT_MOCK=1` forces
   the fully-offline path (mock TTS + mock speak) even when creds exist.
@@ -811,6 +813,69 @@ well-formed prompt, before it reaches the agent. Pipeline below `Broker.send` is
   handed back RAW and the cleanup spy is never called), and a spoken-order leg (a fast
   second utterance waits for a slow first). A
   `--live` leg reports Gemini cleanup quality as PENDING (never red) without a key.
+
+## Phase 12.1 - steer-injection duplication (the successor to PR #15, CONFIRMED live)
+PR #15 (Phase 11) fixed steer-frame COMPOSITION - `buildSteerPrompt` emits base + exactly
+ONE frame. But the captain's live 2026-07-26 call still saw a single agent message carrying
+the combined steer prompt FOUR times concatenated (two copies of base+frame[c1], then two of
+base+frame[c1;c2;c3]). Each copy was internally correct, so the bug was NOT in composition -
+it was in the INJECTION/COMPOSER layer (`src/session/session.ts#verifiedSubmit`), reproduced
+byte-exactly with a mock pane.
+- **Two coupled defects.** (1) **Retype-on-retry** - a swallowed Enter leaves the typed
+  text in the composer, but the ceo-chat-level retry RE-TYPED the whole line (fm-send.sh
+  itself is already Enter-only-retry; the wrapper stacked a retype on top) -> the two-copies-
+  PER-ROUND. (2) **No idempotent clear before a superseding inject** - `clearComposer`
+  (C-u + Escape) is unreliable in the storm (while claude streams, Escape INTERRUPTS the
+  agent instead of clearing; a long wrapped prompt survives C-u) and cleared BLINDLY, so a
+  steer re-run typed its combined prompt ON TOP of the prior, still-unsubmitted one -> the
+  two-rounds-CONCATENATED. `runStreamingPipeline` (pipeline.ts) awaits `inject` with NO abort
+  check, so a superseded turn's inject still fully types its prompt and leaves it stuck for
+  the next round to pile onto.
+- **The fix - two injection invariants in `verifiedSubmit` (mirrors fm-send's contract):**
+  1. **Idempotence.** `reconcileComposer` runs BEFORE typing: reads the composer with the
+     dim-ghost/border-aware reader; if it holds OUR own stuck text (matches `pending` = the
+     Broker's last-injected line for this session, or a partial of the line we're about to
+     type) it clears + verifies, then types; if it holds text we did NOT write (a human
+     mid-typing) it DEFERS (bounded) and gives up loudly - NEVER clobbers human input.
+  2. **Enter-only retry.** A swallowed Enter is recovered by pressing Enter AGAIN
+     (`submitEnter`), never by retyping - retyping is what duplicated the message.
+- **Dim-ghost/border-aware reader ported into TS** (`stripDimGhost`/`composerContent`/
+  `readComposerContent`/`composerMatchesLine`), mirroring firstmate's
+  `bin/fm-tmux-lib.sh` `fm_tmux_strip_ghost` + `fm_tmux_composer_state`: capture the styled
+  rows from the pane top THROUGH the caret row (`capture-pane -e`) - a WRAPPED prompt puts
+  the caret on its last row, so a caret-row-only read would see only the tail, never the
+  head - drop dim/faint (SGR 2) ghost runs per row and the box borders (`│`/`┃` everywhere,
+  ASCII `|` only at row edges - an interior `|` is prompt text), then anchor on the LAST
+  row STARTING with the composer glyph (ONLY `❯`/`>` at row start - `#`/`$`/`%` are prompt
+  TEXT, so "check PR #15" is never truncated) and join it with its continuation rows. A
+  claude ghost SUGGESTION reads as an EMPTY box (not pending human input), a truecolour
+  payload's "2" is never mistaken for dim, and conversation rows above the box are never
+  composer content. A GLYPH-LESS capture that is just claude's busy footer ("esc to
+  interrupt" / "Working...") reads as EMPTY too, but POST-GLYPH text mentioning those
+  words is genuine composer input, never blanked. This is the reader idempotence uses
+  to tell "our stuck text" / "empty" / "human text" apart.
+  `composerMatchesLine` needs STRONG evidence for a SHORT line: a line of >= 16
+  normalized chars matches on its first-16-char head (a wrapped prompt's head is always
+  in the joined content), but a shorter line - the raw yes/no/ok confirmations the D4
+  guard-send path injects - must EQUAL the composer content exactly; a substring test
+  would claim human text merely containing the word ("not sure yet" contains "no") and
+  the reconcile path would clear it. False-FOREIGN (defer) over false-OURS (clobber).
+- **`pending` is tracked in the Broker** (`Broker.pendingInject`, per session): set to the
+  text just before each `fmSend` and cleared to null only once the submit VERIFIES the box
+  emptied - so a swallowed/superseded inject carries its stuck text forward and the next
+  inject clears it. All steer re-runs (phone/web/SMS) route through
+  `TurnRunner.run -> Driver.send -> Broker.send -> fmSend`, so this ONE fix covers every
+  transport.
+- **`VerifiedSubmitDeps` changed shape** (`sendOnce`/`holdsText` -> `typeAndSubmit`/
+  `submitEnter`/`readComposer`) - a retype is no longer even expressible at the retry.
+- **Validation:** `npm run validate` leg `regression - steer inject is idempotent +
+  Enter-only (no duplication)` drives a mock pane through the exact repro (inject c1-combined;
+  supersede with c1;c2;c3-combined before it submits; flaky-Enter retry) and asserts the
+  finally-submitted message is EXACTLY the final combined prompt - base once, only the final
+  frame - plus the ghost/border reader units and the human-defer (never-clobber) guard,
+  incl. the short-confirmation ownership cases (a 'no' inject defers on human 'not sure
+  yet'; an exactly-'no' composer is ours and submits clean). It is
+  RED under a regression of EITHER invariant. Real tmux Escape/clear timing is captain-gated.
 
 ## Validation / shipping
 - Validate and ship via **no-mistakes** (`/no-mistakes`); never push to `main` or self-merge.

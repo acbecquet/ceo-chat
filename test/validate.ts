@@ -47,6 +47,7 @@ import {
 import {
   verifiedSubmit, paneHoldsText, resolveTargetFromEnv, attachTarget, paneCurrentPath,
   sessionExists, capturePane, capturePaneAnsi, resolveSessionWindow,
+  stripDimGhost, composerContent, composerMatchesLine, type VerifiedSubmitDeps,
 } from '../src/session/session.ts';
 import { runPipeline, sentenceChunks } from '../src/broker/pipeline.ts';
 import { Reporter } from './harness/report.ts';
@@ -1130,22 +1131,209 @@ await reporter.leg('regression — fm-send false-negative (verified submit)', as
   // Case A: fm-send exits NON-ZERO but composer cleared -> submit LANDED (no retry).
   let sends = 0;
   const a = await verifiedSubmit('deploy now', {
-    sendOnce: async () => { sends++; return 1; /* false-negative non-zero */ },
-    holdsText: () => false, // composer cleared = real proof of submit
+    typeAndSubmit: async () => { sends++; return 1; /* false-negative non-zero */ },
+    submitEnter: async () => {},
+    readComposer: () => '', // composer cleared = real proof of submit
     clear: () => {}, sleep: () => Promise.resolve(),
   });
   t.ok(a.ok && !a.retried && a.fmExit === 1, 'non-zero exit + cleared composer => success, no double-submit');
   t.eq(sends, 1, 'did not blind-retry a landed submit');
 
-  // Case B: composer still holds text on first try -> exactly one retry, then ok.
-  let sendsB = 0;
+  // Case B: composer still holds text on first try -> retry ENTER ONLY (never retype),
+  // then verified. Exactly ONE typeAndSubmit, exactly ONE submitEnter.
+  let typesB = 0, entersB = 0, submitted = false;
   const b = await verifiedSubmit('deploy now', {
-    sendOnce: async () => { sendsB++; return 0; },
-    holdsText: () => sendsB < 2, // holds until the second send
+    typeAndSubmit: async () => { typesB++; return 0; },
+    submitEnter: async () => { entersB++; submitted = true; },
+    readComposer: () => (submitted ? '' : 'deploy now'), // clears only after the Enter retry
     clear: () => {}, sleep: () => Promise.resolve(),
   }, { pollTries: 2, pollMs: 1 });
-  t.ok(b.ok && b.retried, 'genuinely-stuck submit is retried once and then verified');
-  t.eq(sendsB, 2, 'retried exactly once');
+  t.ok(b.ok && b.retried, 'genuinely-stuck submit is retried and then verified');
+  t.eq(typesB, 1, 'typed the line exactly ONCE (retry is Enter-only, never a retype)');
+  t.eq(entersB, 1, 'retried with a single Enter-only press');
+});
+
+// Steer-injection duplication - the successor to PR #15's steer-FRAME fix (captain's
+// live 2026-07-26 four-copy bug). PR #15 made buildSteerPrompt compose base+ONE frame
+// correctly, but a superseding steer RE-RUN typed its combined prompt into the composer
+// WITHOUT clearing the previous, still-unsubmitted one, and the verified-submit retry
+// RE-TYPED - so copies accumulated and submitted as one giant message. This asserts the
+// two injection invariants that fix it, with a mock pane modelling the composer.
+await reporter.leg('regression - steer inject is idempotent + Enter-only (no duplication)', async (t) => {
+  // Dim-ghost / border-aware reader: a claude ghost suggestion must read as EMPTY, real
+  // typed text as pending, and box borders/glyph are stripped.
+  const dim = (s: string) => `\x1b[2m${s}\x1b[0m`;
+  t.eq(composerContent(`│ ❯ ${dim('try running the tests')} │`), '', 'dim ghost suggestion reads as empty composer');
+  t.eq(composerContent('│ ❯ restart the api server │'), 'restart the api server', 'real typed text survives border/glyph strip');
+  t.eq(composerContent('│ ❯  │'), '', 'bare composer reads empty');
+  t.eq(stripDimGhost(`keep${dim('drop')}keep`), 'keepkeep', 'stripDimGhost drops only the faint run');
+  t.eq(stripDimGhost('a\x1b[38;2;1;2;3mb\x1b[0mc'), 'abc', 'truecolour payload (its "2") is not mistaken for dim');
+
+  // Prompt-TEXT symbols are never prompt glyphs: a line containing '#'/'$'/'%'/'>'/'|'
+  // reads back FULL, not truncated at the last symbol (the old glyph set [❯>%#$] plus
+  // blanket '|'-blanking truncated these, false-positived cleared(), and re-created the
+  // very concatenation this leg guards).
+  const symbolic = 'check PR #15 - it costs $5, is 50% done a|b > merge when green';
+  t.eq(composerContent(`│ ❯ ${symbolic} │`), symbolic, 'a #/$/%/>/| - bearing prompt is read back full, not truncated');
+  t.ok(composerMatchesLine(composerContent(`│ ❯ ${symbolic} │`), symbolic), 'and it matches its own injected line');
+  t.eq(composerContent('│ ❯ ends in 100% │'), 'ends in 100%', 'a line ENDING in a symbol is not read as an empty composer');
+
+  // A busy FOOTER is a distinct glyph-less pane line, never text extracted from inside
+  // the composer box: a typed prompt that itself mentions "working..." or "esc to
+  // interrupt" is real input and reads back FULL (blanking it would false-positive
+  // cleared() and lose the correction). Only the glyph-less footer capture blanks.
+  const busyish = 'why is it still working... press esc to interrupt it';
+  t.eq(composerContent(`│ ❯ ${busyish} │`), busyish, "a prompt mentioning 'working...'/'esc to interrupt' reads back full, not as a busy footer");
+  t.ok(composerMatchesLine(composerContent(`│ ❯ ${busyish} │`), busyish), 'and it matches its own injected line (cleared() cannot false-positive)');
+  t.eq(composerContent('✻ Thinking… (esc to interrupt)'), '', 'the actual glyph-less busy footer still reads empty');
+  t.eq(composerContent('· Working... on it'), '', 'a glyph-less Working... spinner row still reads empty');
+
+  // Multi-row capture: a wrapped prompt joins its glyph (head) row with the continuation
+  // rows below it; conversation rows above the box - even ones starting with '>' - are
+  // never composer content, and an empty box under conversation still reads empty.
+  t.eq(composerContent('│ ❯ alpha beta │\n│ gamma delta │'), 'alpha beta gamma delta', 'wrapped composer joins head + continuation rows');
+  t.eq(composerContent('> an old prompt echo\n│ ❯ fresh text │'), 'fresh text', 'the LAST glyph row wins - conversation above the box is ignored');
+  t.eq(composerContent('some reply text above\n│ ❯  │'), '', 'an empty box under conversation reads empty');
+
+  // A mock pane: send-keys -l APPENDS to the buffer; Enter submits (or is swallowed while
+  // flaky); the styled read renders the visible rows from the pane top through the caret,
+  // WRAPPING a long buffer across rows - glyph on the FIRST row only, continuation rows
+  // without one, the caret on the tail row - under a line of conversation. This is the
+  // composer contract the real tmux pane obeys.
+  function makePane(clearWorks = true, wrapWidth = 24) {
+    let buffer = '';
+    const submitted: string[] = [];
+    let swallow = 0;
+    let types = 0;
+    return {
+      type(line: string) { buffer += line; types++; },
+      enter() {
+        if (swallow > 0) { swallow--; return; }        // Enter swallowed (agent busy)
+        if (buffer.trim()) { submitted.push(buffer); buffer = ''; }
+      },
+      clear() { if (clearWorks) buffer = ''; },        // model an ineffective clear too
+      read() {
+        const above = '· On it - one moment.\n╭──────────────────────────╮\n';
+        if (!buffer) return `${above}│ ❯  │`;
+        const rows: string[] = [];
+        for (let i = 0; i < buffer.length; i += wrapWidth) {
+          const seg = buffer.slice(i, i + wrapWidth);
+          rows.push(rows.length === 0 ? `│ ❯ ${seg} │` : `│ ${seg} │`);
+        }
+        return above + rows.join('\n');
+      },
+      setSwallow(n: number) { swallow = n; },
+      get buffer() { return buffer; },
+      get types() { return types; },
+      submitted,
+    };
+  }
+  const depsFor = (p: ReturnType<typeof makePane>): VerifiedSubmitDeps => ({
+    typeAndSubmit: async (l: string) => { p.type(l); p.enter(); return 0; },
+    submitEnter: async () => { p.enter(); },
+    readComposer: () => composerContent(p.read()),
+    clear: () => p.clear(),
+    sleep: () => Promise.resolve(),
+  });
+
+  const base = 'restart the api server';
+  const c1 = buildSteerPrompt(base, ['use the staging config'], 'phone');
+  const c1c2c3 = buildSteerPrompt(base, ['use the staging config', 'not production', 'the west region one'], 'phone');
+
+  const pane = makePane();
+
+  // Round 1: the c1 combined prompt. Its Enter is swallowed forever - the correction
+  // supersedes it BEFORE it submits, leaving c1 stuck in the composer (throws).
+  pane.setSwallow(999);
+  let threw = false;
+  try { await verifiedSubmit(c1, depsFor(pane), { pollTries: 2, pollMs: 1 }); } catch { threw = true; }
+  t.ok(threw, 'round 1 could not submit (superseded before Enter landed) - text left in composer');
+  t.eq(pane.types, 1, 'round 1 typed exactly ONCE despite the retry (Enter-only, no retype)');
+  t.ok(composerMatchesLine(pane.buffer, c1), 'the c1 combined prompt is stuck in the composer');
+  // The reader itself must see the WRAPPED stuck prompt head-first: the caret sits on
+  // the tail row, so a caret-row-only read would see only the tail, false-positive
+  // cleared(), and misclassify our own text as human input on the next inject.
+  t.ok(composerContent(pane.read()).startsWith('restart the api server'),
+    'the wrapped stuck prompt is read head-first, not tail-only');
+  t.ok(composerMatchesLine(composerContent(pane.read()), c1),
+    'the reader recognizes the wrapped stuck prompt as OUR injected line (cleared() cannot false-positive)');
+
+  // Round 2: the superseding c1;c2;c3 combined prompt. `pending` = round 1's stuck text.
+  // First Enter swallowed once (flaky), then the Enter-only retry lands.
+  const typesBefore = pane.types;
+  pane.setSwallow(1);
+  const r = await verifiedSubmit(c1c2c3, depsFor(pane), { pollTries: 2, pollMs: 1, pending: c1 });
+  t.ok(r.ok, 'round 2 submitted');
+  t.eq(pane.types - typesBefore, 1, 'round 2 typed the combined prompt exactly ONCE (Enter-only retry)');
+
+  // The finally-submitted message: base EXACTLY once, only the FINAL frame, no round-1
+  // frame leaked, nothing concatenated.
+  t.eq(pane.submitted.length, 1, 'exactly one message submitted (no partial + accumulation)');
+  const msg = pane.submitted[0] ?? '';
+  t.eq(msg, c1c2c3, 'the submitted message is exactly the final combined prompt');
+  t.eq(msg.split(base).length - 1, 1, 'the base utterance appears EXACTLY once');
+  t.ok(msg.includes('use the staging config') && msg.includes('not production') && msg.includes('the west region one'), 'all three corrections present in the one final frame');
+  t.eq(pane.buffer, '', 'composer left clean after submit');
+
+  // Idempotence guard: a HUMAN mid-typing in the pane is NEVER clobbered - the inject
+  // defers (bounded) and gives up loudly rather than overwriting foreign text.
+  const humanPane = makePane();
+  humanPane.type('hey what are you doing'); // a human typed this, not us
+  let deferredThrew = false;
+  try {
+    await verifiedSubmit('inject our prompt now', depsFor(humanPane),
+      { pollTries: 2, pollMs: 1, pending: c1, deferTries: 2, deferMs: 1 });
+  } catch { deferredThrew = true; }
+  t.ok(deferredThrew, 'foreign (human) composer text is deferred, not clobbered');
+  t.eq(humanPane.submitted.length, 0, 'never submitted over the human text');
+  t.ok(humanPane.buffer.includes('hey what are you doing'), 'the human text is left intact');
+
+  // Short-line ownership (the raw yes/no confirmations the D4 guard-send path injects):
+  // a line under 16 chars must match the composer EXACTLY - a human line that merely
+  // contains or starts with the word is FOREIGN (deferred, never cleared/submitted over).
+  t.ok(!composerMatchesLine('not sure yet', 'no'), "human 'not sure yet' is not our 'no' (no substring match)");
+  t.ok(!composerMatchesLine('yes we should wait', 'yes'), "human 'yes we should wait' is not our 'yes' (no prefix match)");
+  t.ok(composerMatchesLine('no', 'no'), "a composer holding exactly 'no' IS our short line");
+  for (const [human, short] of [['not sure yet', 'no'], ['yes we should wait', 'yes']] as const) {
+    const shortPane = makePane();
+    shortPane.type(human); // a human typed this, not us
+    let shortDeferred = false;
+    try {
+      await verifiedSubmit(short, depsFor(shortPane),
+        { pollTries: 2, pollMs: 1, pending: short, deferTries: 2, deferMs: 1 });
+    } catch { shortDeferred = true; }
+    t.ok(shortDeferred, `a short '${short}' inject defers on human '${human}', never clobbers`);
+    t.eq(shortPane.submitted.length, 0, `never submitted over the human '${human}'`);
+    t.ok(shortPane.buffer.includes(human), `the human '${human}' survives intact`);
+  }
+  // ...while a composer holding EXACTLY our own stuck short confirmation is recognized
+  // as ours, cleared, and the new inject submits clean.
+  const ownShortPane = makePane();
+  ownShortPane.type('no');
+  const rShort = await verifiedSubmit('no', depsFor(ownShortPane),
+    { pollTries: 2, pollMs: 1, pending: 'no' });
+  t.ok(rShort.ok, "our own stuck 'no' is recognized, cleared, and the inject submits");
+  t.eq(ownShortPane.submitted.length, 1, 'exactly one short confirmation submitted');
+  t.eq(ownShortPane.submitted[0], 'no', "the submitted message is exactly 'no' (no concatenation)");
+
+  // A stuck prompt whose TEXT mentions the busy-footer phrases still reads as pending,
+  // so its swallowed Enter is recovered by the Enter-only retry (blanking it as a
+  // footer would false-positive cleared() and silently lose the line).
+  const busyPane = makePane();
+  busyPane.setSwallow(1);
+  const rBusy = await verifiedSubmit(busyish, depsFor(busyPane), { pollTries: 2, pollMs: 1 });
+  t.ok(rBusy.ok && rBusy.retried, 'a swallowed Enter on a busy-phrase prompt is seen as still-holds and retried');
+  t.eq(busyPane.submitted.length, 1, 'the busy-phrase prompt actually submitted');
+  t.eq(busyPane.submitted[0], busyish, 'submitted exactly once, unmodified');
+
+  // D5 fallback: if clear physically won't work (an unclearable composer), the inject
+  // still PROCEEDS and submits so the correction is never lost - it must not hang/throw.
+  const stuckPane = makePane(false); // clear is a no-op
+  stuckPane.type(c1);                // our own stuck text that will not clear
+  const r2 = await verifiedSubmit(c1c2c3, depsFor(stuckPane),
+    { pollTries: 2, pollMs: 1, pending: c1, clearTries: 3 });
+  t.ok(r2.ok, 'an unclearable OWN-text composer still submits (correction preserved, D5)');
+  t.eq(stuckPane.submitted.length, 1, 'exactly one message submitted even when clear fails');
 });
 
 // ═══════════════════════ EDGE CASES (plan §7) ═══════════════════════════════

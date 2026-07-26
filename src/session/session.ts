@@ -318,6 +318,127 @@ export function paneHoldsText(pane: string, line: string): boolean {
   return promptRow.replace(/\s+/g, ' ').includes(head.slice(0, 16));
 }
 
+// ---- dim-ghost / border-aware composer reader (mirrors firstmate's
+// bin/fm-tmux-lib.sh fm_tmux_strip_ghost + fm_tmux_composer_state) ----
+//
+// claude renders a predicted-next-prompt SUGGESTION as dim/faint (ANSI SGR 2) text
+// inside an otherwise-empty composer. A plain `capture-pane` can't tell that ghost
+// apart from text a human actually typed, so the injection idempotence check below
+// (clear OUR stuck text, but NEVER clobber a human mid-typing) must read the composer
+// with styling and drop the dim runs first. These pure helpers do exactly that, so
+// the harness can assert them, and ceo-chat classifies the pane the same way the
+// away-mode daemon does.
+
+// Strip dim/faint (SGR 2) styled runs and all ESC sequences from ONE styled capture
+// line, leaving the normal-intensity bytes a human actually typed. A reset (SGR 0) or
+// normal-intensity (SGR 22) ends a dim run; an RGB/256 colour payload (38/48/58) is
+// skipped so a "2" inside it (truecolour mode) never reads as dim. Pure. Mirrors the
+// awk in fm_tmux_strip_ghost.
+export function stripDimGhost(styled: string): string {
+  let out = '';
+  let dim = false;
+  const n = styled.length;
+  let i = 0;
+  while (i < n) {
+    const c = styled[i]!;
+    if (c === '\x1b') {
+      if (styled[i + 1] === '[') {
+        let j = i + 2;
+        let params = '';
+        while (j < n && !/[@-~]/.test(styled[j]!)) { params += styled[j]!; j++; }
+        if (j < n && styled[j] === 'm') {
+          const codes = (params === '' ? '0' : params).split(';');
+          for (let p = 0; p < codes.length; p++) {
+            const code = (codes[p]!.split(':')[0] || '0');
+            if (code === '38' || code === '48' || code === '58') {
+              // Skip the colour payload so its digits don't flip the dim flag.
+              const mode = codes[p + 1];
+              if (mode !== undefined && mode.indexOf(':') === -1) {
+                const mc = mode.split(':')[0] || '0';
+                if (mc === '5') p += 2; else if (mc === '2') p += 4; else p += 1;
+              }
+            } else if (code === '2') dim = true;
+            else if (code === '0' || code === '22') dim = false;
+          }
+        }
+        if (j < n) { i = j + 1; continue; }
+      }
+      i += 1; continue; // lone/other ESC: drop the ESC byte only
+    }
+    if (!dim) out += c;
+    i++;
+  }
+  return out;
+}
+
+// The plain composer content from a multi-row styled capture ending at the caret row.
+// Each row is ghost-stripped and box-border-stripped (│ ┃ everywhere, an ASCII '|'
+// only at the row edges - an interior '|' is prompt text, never a border). The
+// composer's head row is the LAST row that STARTS with the claude prompt glyph
+// (only ❯ or >, anchored at row start - '#'/'$'/'%' are prompt TEXT, not glyphs, so
+// "check PR #15" is never truncated at the '#'); its post-glyph text joined with the
+// continuation rows below it (a wrapped prompt) is the content. Rows above the glyph
+// row are conversation, not composer. '' for a blank/bare composer - the signal
+// that the box is safe to type into. No glyph row (a dialog/odd pane) -> the whole
+// stripped capture, '' when that capture is just claude's busy footer. Pure.
+export function composerContent(styled: string): string {
+  const rows = styled.split('\n').map((row) => {
+    const s = stripDimGhost(row).replace(/[│┃]/g, ' ');
+    return s.replace(/^(\s*)\|/, '$1 ').replace(/\|(\s*)$/, ' $1');
+  });
+  let head = '';
+  let glyphRow = -1;
+  for (let i = 0; i < rows.length; i++) {
+    const m = rows[i]!.match(/^\s*[❯>]\s?(.*)$/);
+    if (m) { glyphRow = i; head = m[1]!; }
+  }
+  if (glyphRow >= 0) {
+    // Post-glyph text is genuine composer input - a prompt that itself mentions
+    // "working..." or "esc to interrupt" is never mistaken for the busy footer.
+    return [head, ...rows.slice(glyphRow + 1)].join(' ').replace(/\s+/g, ' ').trim();
+  }
+  const s = rows.join(' ').replace(/\s+/g, ' ').trim();
+  // A glyph-less capture may BE claude's busy footer - that is not pending input.
+  if (/esc (?:to )?interrupt|Working\.\.\./i.test(s)) return '';
+  return s;
+}
+
+// Does the composer's plain content correspond to `line` we injected? A line of >= 16
+// normalized chars matches on its first-16-char head (a discriminating prefix - the
+// reader joins a wrapped prompt's head row with its continuation rows, so the head is
+// always present in the content). A SHORTER line (the raw yes/no/ok confirmations the
+// D4 guard-send path injects) must EQUAL the content exactly: a substring test would
+// claim human text that merely contains the word ("not sure yet" contains "no"), and
+// the reconcile path would clear it - prefer a false-FOREIGN (harmless defer) over a
+// false-OURS (clobbered human text).
+export function composerMatchesLine(content: string, line: string): boolean {
+  const norm = line.replace(/\s+/g, ' ').trim();
+  if (!norm) return false;
+  const c = content.replace(/\s+/g, ' ').trim();
+  if (norm.length < 16) return c === norm;
+  return c.includes(norm.slice(0, 16));
+}
+
+// Read the live composer's plain content (dim-ghost/border-aware). Captures the styled
+// rows from the top of the visible pane THROUGH the caret row - a wrapped prompt puts
+// the caret on its LAST row, so a caret-row-only capture would see only the tail, never
+// the head row that bears the composer glyph. composerContent anchors on the LAST glyph
+// row, so the conversation rows above the box never read as composer content. '' on an
+// empty box or an unreadable pane (fail-safe: an unknown pane is treated as empty so
+// injection is never blocked by a transient tmux read error).
+export function readComposerContent(target: string = TARGET): string {
+  let cy: string;
+  try {
+    cy = sh('tmux', ['display-message', '-p', '-t', target, '-F', '#{cursor_y}']).trim();
+  } catch { return ''; }
+  if (!/^\d+$/.test(cy)) return '';
+  let raw: string;
+  try {
+    raw = sh('tmux', ['capture-pane', '-e', '-p', '-t', target, '-S', '0', '-E', cy]);
+  } catch { return ''; }
+  return composerContent(raw);
+}
+
 function fmSendOnce(line: string, { target = TARGET, log = noop }: { target?: string; log?: Log }): Promise<number> {
   return new Promise<number>((resolve) => {
     log(`fm-send.sh ${target} "${line.length > 60 ? line.slice(0, 57) + '…' : line}"`);
@@ -339,33 +460,119 @@ export interface VerifiedSubmitResult {
 }
 
 export interface VerifiedSubmitDeps {
-  sendOnce: (line: string) => Promise<number>;
-  holdsText: (line: string) => boolean;
+  /** Type the line into the composer ONCE and submit it (fm-send: type + its own
+   *  internal Enter-only retry). Returns the fm-send exit code. */
+  typeAndSubmit: (line: string) => Promise<number>;
+  /** Press Enter ONLY - submit already-typed text WITHOUT retyping it. The
+   *  swallowed-Enter recovery: the text is already in the box, so retyping would
+   *  duplicate the message (the steer-injection duplication). */
+  submitEnter: () => Promise<void>;
+  /** The live composer's plain content (dim-ghost/border-aware), '' when the box is
+   *  empty. Source of truth for both submit verification and idempotence. */
+  readComposer: () => string;
+  /** Clear the composer (kill-line + Escape). */
   clear: () => void;
   sleep: (ms: number) => Promise<void>;
   log?: Log;
+}
+
+export interface VerifiedSubmitOpts {
+  pollTries?: number;
+  pollMs?: number;
+  /** Text a PRIOR (superseded) injection left UNSUBMITTED in the composer, if any.
+   *  Injection idempotence: our own stuck text is cleared before we type the new
+   *  prompt; text that matches NEITHER this nor `line` is treated as human input and
+   *  is DEFERRED, never clobbered. */
+  pending?: string;
+  /** How long to wait for FOREIGN (human) composer text to clear before giving up. */
+  deferTries?: number;
+  deferMs?: number;
+  /** How many times to clear+verify OUR own stuck text before proceeding loudly. */
+  clearTries?: number;
+}
+
+// Before typing a (possibly superseding) prompt, reconcile whatever is already sitting
+// in the composer. Injection idempotence (the steer-duplication fix): a superseded
+// steer re-run must never type ON TOP of the previous, still-unsubmitted combined
+// prompt - that concatenates copies which submit as one giant message. So:
+//   - empty box                              -> return, safe to type.
+//   - holds OUR own stuck text (== `pending` -> our last injection, or a partial of the
+//     `line` we're about to type)            -> clear it, verify, then type.
+//   - holds text we did NOT write (a human   -> DEFER (bounded): never clobber human
+//     mid-typing in the pane)                    input; give up loudly if it never clears.
+// Uses the dim-ghost-aware reader so a claude ghost suggestion reads as empty (not human
+// input). Pure/injectable.
+async function reconcileComposer(
+  line: string,
+  deps: VerifiedSubmitDeps,
+  opts: VerifiedSubmitOpts,
+): Promise<void> {
+  const log = deps.log ?? noop;
+  const pending = opts.pending;
+  const deferTries = opts.deferTries ?? 10;
+  const deferMs = opts.deferMs ?? 500;
+  const clearTries = opts.clearTries ?? 4;
+  for (let i = 0; ; i++) {
+    const content = deps.readComposer().trim();
+    if (!content) return; // empty box -> safe to type
+    const ours =
+      (pending !== undefined && pending !== '' && composerMatchesLine(content, pending)) ||
+      composerMatchesLine(content, line);
+    if (ours) {
+      log('composer holds our own unsubmitted injection -> clearing before typing (idempotent)');
+      // Clear and VERIFY it emptied before typing - typing on top would re-create the
+      // concatenation. Escalate a bounded number of times (a single kill-line can miss a
+      // long wrapped prompt or race a redraw).
+      for (let c = 0; c < clearTries; c++) {
+        deps.clear();
+        await deps.sleep(400);
+        if (!deps.readComposer().trim()) return; // verified empty
+      }
+      // Still holding our own text after repeated clears. Proceeding preserves the
+      // correction (D5: never silently lose it) at the cost of a possible duplicate, so
+      // make the failure LOUD - an unclearable composer is a real tmux/keybinding problem.
+      log('WARNING: composer would not clear after ' + clearTries +
+        ' attempts - proceeding to type (correction preserved; possible duplicate)');
+      return;
+    }
+    if (i >= deferTries) {
+      throw new Error('composer holds text we did not write (human input) - refusing to overwrite');
+    }
+    log('composer holds foreign text (human?) -> deferring, not clobbering');
+    await deps.sleep(deferMs);
+  }
 }
 
 // PHASE-0 FINDING baked in (regression-guarded): on claude v2.1.x, fm-send.sh
 // frequently EXITS NON-ZERO ("Enter swallowed") even though the text DID submit and
 // the agent replies — a false negative from its composer-clear read. So
 // composer-cleared (verified by US, independent of fm-send) is the source of truth.
-// We only ever re-send when the composer GENUINELY still holds our text, so a
-// misreported-but-landed submit is never double-submitted.
+//
+// TWO invariants keep a superseding steer re-run from DUPLICATING the message
+// (captain's live 2026-07-26 four-copy bug):
+//   1. IDEMPOTENCE - reconcileComposer() clears our own stuck text (never a human's)
+//      BEFORE typing, so round N+1 never piles onto round N's unsubmitted prompt.
+//   2. ENTER-ONLY RETRY - a swallowed Enter leaves our text in the box, so the retry
+//      presses Enter again; it NEVER retypes the line (retyping was the two-copies-
+//      per-round half of the bug). Mirrors fm-send's own verified-submit contract.
 //
 // Pure/injectable so the validation harness can drive every branch deterministically.
 export async function verifiedSubmit(
   line: string,
   deps: VerifiedSubmitDeps,
-  { pollTries = 16, pollMs = 500 }: { pollTries?: number; pollMs?: number } = {},
+  opts: VerifiedSubmitOpts = {},
 ): Promise<VerifiedSubmitResult> {
   const log = deps.log ?? noop;
-  deps.clear();
-  await deps.sleep(400);
-  const exit1 = await deps.sendOnce(line);
+  const pollTries = opts.pollTries ?? 16;
+  const pollMs = opts.pollMs ?? 500;
+  const cleared = (): boolean => !composerMatchesLine(deps.readComposer(), line);
 
+  // (1) Idempotence: clear our own leftover / never clobber human text, before typing.
+  await reconcileComposer(line, deps, opts);
+
+  const exit1 = await deps.typeAndSubmit(line);
   for (let i = 0; i < pollTries; i++) {
-    if (!deps.holdsText(line)) {
+    if (cleared()) {
       if (exit1 !== 0) {
         log('note: fm-send exited non-zero but composer CLEARED -> submit landed (false-negative)');
       }
@@ -374,30 +581,33 @@ export async function verifiedSubmit(
     await deps.sleep(pollMs);
   }
 
-  // Composer still holds our text -> genuinely not submitted. Clear and retry once.
-  log('composer still holds the text -> clearing and retrying once');
-  deps.clear();
-  await deps.sleep(1200);
-  const exit2 = await deps.sendOnce(line);
+  // (2) Composer still holds our text -> the Enter was swallowed. Retry ENTER ONLY -
+  // the line is already typed, so pressing Enter again submits it without duplicating.
+  log('composer still holds the text -> retrying Enter only (never retype)');
+  await deps.submitEnter();
   for (let i = 0; i < pollTries; i++) {
-    if (!deps.holdsText(line)) {
-      return { ok: true, fmExit: exit2, composerVerified: true, retried: true };
+    if (cleared()) {
+      return { ok: true, fmExit: exit1, composerVerified: true, retried: true };
     }
     await deps.sleep(pollMs);
   }
-  throw new Error('text not submitted (composer still holds it after retry)');
+  throw new Error('text not submitted (composer still holds it after Enter-only retry)');
 }
 
-// Real verified submit against the live tmux session.
+// Real verified submit against the live tmux session. `pending` is the text a prior,
+// superseded injection may have left in this pane's composer (tracked by the Broker per
+// session) so idempotence can recognize + clear OUR own stuck text without touching a
+// human's.
 export async function fmSend(
   line: string,
-  { target = TARGET, log = noop }: { target?: string; log?: Log } = {},
+  { target = TARGET, log = noop, pending }: { target?: string; log?: Log; pending?: string } = {},
 ): Promise<VerifiedSubmitResult> {
   return verifiedSubmit(line, {
-    sendOnce: (l) => fmSendOnce(l, { target, log }),
-    holdsText: (l) => composerHoldsText(l, target),
+    typeAndSubmit: (l) => fmSendOnce(l, { target, log }),
+    submitEnter: async () => { sendKey(target, 'Enter'); },
+    readComposer: () => readComposerContent(target),
     clear: () => clearComposer(target),
     sleep,
     log,
-  });
+  }, { pending });
 }
