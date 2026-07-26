@@ -371,31 +371,49 @@ export function stripDimGhost(styled: string): string {
   return out;
 }
 
-// The plain composer content on the cursor line: ghost-stripped, box borders removed
-// (│ ┃ |), the prompt glyph dropped, trimmed. '' for a blank/bare/busy composer - the
-// signal that the box is safe to type into. Pure.
+// The plain composer content from a multi-row styled capture ending at the caret row.
+// Each row is ghost-stripped and box-border-stripped (│ ┃ everywhere, an ASCII '|'
+// only at the row edges - an interior '|' is prompt text, never a border). The
+// composer's head row is the LAST row that STARTS with the claude prompt glyph
+// (only ❯ or >, anchored at row start - '#'/'$'/'%' are prompt TEXT, not glyphs, so
+// "check PR #15" is never truncated at the '#'); its post-glyph text joined with the
+// continuation rows below it (a wrapped prompt) is the content. Rows above the glyph
+// row are conversation, not composer. '' for a blank/bare/busy composer - the signal
+// that the box is safe to type into. No glyph row (a dialog/odd pane) -> the whole
+// stripped capture. Pure.
 export function composerContent(styled: string): string {
-  let s = stripDimGhost(styled).replace(/[│┃|]/g, ' ');
-  // Take the text AFTER the last prompt glyph on the line (the composer input), else
-  // the whole trimmed line (a capture without a rendered glyph).
-  const m = s.match(/[❯>%#$]\s?([^\n]*)$/);
-  s = (m ? m[1]! : s).replace(/\s+/g, ' ').trim();
-  // A busy footer landing on the cursor line is not pending input.
+  const rows = styled.split('\n').map((row) => {
+    const s = stripDimGhost(row).replace(/[│┃]/g, ' ');
+    return s.replace(/^(\s*)\|/, '$1 ').replace(/\|(\s*)$/, ' $1');
+  });
+  let head = '';
+  let glyphRow = -1;
+  for (let i = 0; i < rows.length; i++) {
+    const m = rows[i]!.match(/^\s*[❯>]\s?(.*)$/);
+    if (m) { glyphRow = i; head = m[1]!; }
+  }
+  const joined = glyphRow >= 0 ? [head, ...rows.slice(glyphRow + 1)].join(' ') : rows.join(' ');
+  const s = joined.replace(/\s+/g, ' ').trim();
+  // A busy footer landing in the capture is not pending input.
   if (/esc (?:to )?interrupt|Working\.\.\./i.test(s)) return '';
   return s;
 }
 
 // Does the composer's plain content correspond to `line` we injected? Head match on the
-// normalized first chars (a long wrapped prompt only shows its head on the cursor line).
+// normalized first chars - the reader joins a wrapped prompt's head row with its
+// continuation rows, so the injected line's head is always present in the content.
 export function composerMatchesLine(content: string, line: string): boolean {
   const head = line.replace(/\s+/g, ' ').trim().slice(0, 16);
   if (!head) return false;
   return content.replace(/\s+/g, ' ').includes(head);
 }
 
-// Read the live composer's plain content (dim-ghost/border-aware). Captures ONLY the
-// cursor row WITH styling, strips the ghost/borders/glyph, and returns the text - '' on
-// an empty box or an unreadable pane (fail-safe: an unknown pane is treated as empty so
+// Read the live composer's plain content (dim-ghost/border-aware). Captures the styled
+// rows from the top of the visible pane THROUGH the caret row - a wrapped prompt puts
+// the caret on its LAST row, so a caret-row-only capture would see only the tail, never
+// the head row that bears the composer glyph. composerContent anchors on the LAST glyph
+// row, so the conversation rows above the box never read as composer content. '' on an
+// empty box or an unreadable pane (fail-safe: an unknown pane is treated as empty so
 // injection is never blocked by a transient tmux read error).
 export function readComposerContent(target: string = TARGET): string {
   let cy: string;
@@ -405,7 +423,7 @@ export function readComposerContent(target: string = TARGET): string {
   if (!/^\d+$/.test(cy)) return '';
   let raw: string;
   try {
-    raw = sh('tmux', ['capture-pane', '-e', '-p', '-t', target, '-S', cy, '-E', cy]);
+    raw = sh('tmux', ['capture-pane', '-e', '-p', '-t', target, '-S', '0', '-E', cy]);
   } catch { return ''; }
   return composerContent(raw);
 }

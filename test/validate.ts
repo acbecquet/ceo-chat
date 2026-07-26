@@ -1169,10 +1169,28 @@ await reporter.leg('regression - steer inject is idempotent + Enter-only (no dup
   t.eq(stripDimGhost(`keep${dim('drop')}keep`), 'keepkeep', 'stripDimGhost drops only the faint run');
   t.eq(stripDimGhost('a\x1b[38;2;1;2;3mb\x1b[0mc'), 'abc', 'truecolour payload (its "2") is not mistaken for dim');
 
+  // Prompt-TEXT symbols are never prompt glyphs: a line containing '#'/'$'/'%'/'>'/'|'
+  // reads back FULL, not truncated at the last symbol (the old glyph set [❯>%#$] plus
+  // blanket '|'-blanking truncated these, false-positived cleared(), and re-created the
+  // very concatenation this leg guards).
+  const symbolic = 'check PR #15 - it costs $5, is 50% done a|b > merge when green';
+  t.eq(composerContent(`│ ❯ ${symbolic} │`), symbolic, 'a #/$/%/>/| - bearing prompt is read back full, not truncated');
+  t.ok(composerMatchesLine(composerContent(`│ ❯ ${symbolic} │`), symbolic), 'and it matches its own injected line');
+  t.eq(composerContent('│ ❯ ends in 100% │'), 'ends in 100%', 'a line ENDING in a symbol is not read as an empty composer');
+
+  // Multi-row capture: a wrapped prompt joins its glyph (head) row with the continuation
+  // rows below it; conversation rows above the box - even ones starting with '>' - are
+  // never composer content, and an empty box under conversation still reads empty.
+  t.eq(composerContent('│ ❯ alpha beta │\n│ gamma delta │'), 'alpha beta gamma delta', 'wrapped composer joins head + continuation rows');
+  t.eq(composerContent('> an old prompt echo\n│ ❯ fresh text │'), 'fresh text', 'the LAST glyph row wins - conversation above the box is ignored');
+  t.eq(composerContent('some reply text above\n│ ❯  │'), '', 'an empty box under conversation reads empty');
+
   // A mock pane: send-keys -l APPENDS to the buffer; Enter submits (or is swallowed while
-  // flaky); the styled read renders the buffer as a composer row. This is the composer
-  // contract the real tmux pane obeys.
-  function makePane(clearWorks = true) {
+  // flaky); the styled read renders the visible rows from the pane top through the caret,
+  // WRAPPING a long buffer across rows - glyph on the FIRST row only, continuation rows
+  // without one, the caret on the tail row - under a line of conversation. This is the
+  // composer contract the real tmux pane obeys.
+  function makePane(clearWorks = true, wrapWidth = 24) {
     let buffer = '';
     const submitted: string[] = [];
     let swallow = 0;
@@ -1184,7 +1202,16 @@ await reporter.leg('regression - steer inject is idempotent + Enter-only (no dup
         if (buffer.trim()) { submitted.push(buffer); buffer = ''; }
       },
       clear() { if (clearWorks) buffer = ''; },        // model an ineffective clear too
-      read() { return buffer ? `│ ❯ ${buffer} │` : '│ ❯  │'; },
+      read() {
+        const above = '· On it - one moment.\n╭──────────────────────────╮\n';
+        if (!buffer) return `${above}│ ❯  │`;
+        const rows: string[] = [];
+        for (let i = 0; i < buffer.length; i += wrapWidth) {
+          const seg = buffer.slice(i, i + wrapWidth);
+          rows.push(rows.length === 0 ? `│ ❯ ${seg} │` : `│ ${seg} │`);
+        }
+        return above + rows.join('\n');
+      },
       setSwallow(n: number) { swallow = n; },
       get buffer() { return buffer; },
       get types() { return types; },
@@ -1213,6 +1240,13 @@ await reporter.leg('regression - steer inject is idempotent + Enter-only (no dup
   t.ok(threw, 'round 1 could not submit (superseded before Enter landed) - text left in composer');
   t.eq(pane.types, 1, 'round 1 typed exactly ONCE despite the retry (Enter-only, no retype)');
   t.ok(composerMatchesLine(pane.buffer, c1), 'the c1 combined prompt is stuck in the composer');
+  // The reader itself must see the WRAPPED stuck prompt head-first: the caret sits on
+  // the tail row, so a caret-row-only read would see only the tail, false-positive
+  // cleared(), and misclassify our own text as human input on the next inject.
+  t.ok(composerContent(pane.read()).startsWith('restart the api server'),
+    'the wrapped stuck prompt is read head-first, not tail-only');
+  t.ok(composerMatchesLine(composerContent(pane.read()), c1),
+    'the reader recognizes the wrapped stuck prompt as OUR injected line (cleared() cannot false-positive)');
 
   // Round 2: the superseding c1;c2;c3 combined prompt. `pending` = round 1's stuck text.
   // First Enter swallowed once (flaky), then the Enter-only retry lands.

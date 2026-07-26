@@ -839,11 +839,17 @@ byte-exactly with a mock pane.
      (`submitEnter`), never by retyping - retyping is what duplicated the message.
 - **Dim-ghost/border-aware reader ported into TS** (`stripDimGhost`/`composerContent`/
   `readComposerContent`/`composerMatchesLine`), mirroring firstmate's
-  `bin/fm-tmux-lib.sh` `fm_tmux_strip_ghost` + `fm_tmux_composer_state`: capture ONLY the
-  cursor row WITH styling (`capture-pane -e`), drop dim/faint (SGR 2) ghost runs and box
-  borders, so a claude ghost SUGGESTION reads as an EMPTY box (not pending human input) and
-  a truecolour payload's "2" is never mistaken for dim. This is the reader idempotence uses
-  to tell "our stuck text" / "empty" / "human text" apart.
+  `bin/fm-tmux-lib.sh` `fm_tmux_strip_ghost` + `fm_tmux_composer_state`: capture the styled
+  rows from the pane top THROUGH the caret row (`capture-pane -e`) - a WRAPPED prompt puts
+  the caret on its last row, so a caret-row-only read would see only the tail, never the
+  head - drop dim/faint (SGR 2) ghost runs per row and the box borders (`│`/`┃` everywhere,
+  ASCII `|` only at row edges - an interior `|` is prompt text), then anchor on the LAST
+  row STARTING with the composer glyph (ONLY `❯`/`>` at row start - `#`/`$`/`%` are prompt
+  TEXT, so "check PR #15" is never truncated) and join it with its continuation rows. A
+  claude ghost SUGGESTION reads as an EMPTY box (not pending human input), a truecolour
+  payload's "2" is never mistaken for dim, and conversation rows above the box are never
+  composer content. This is the reader idempotence uses to tell "our stuck text" /
+  "empty" / "human text" apart.
 - **`pending` is tracked in the Broker** (`Broker.pendingInject`, per session): set to the
   text just before each `fmSend` and cleared to null only once the submit VERIFIES the box
   emptied - so a swallowed/superseded inject carries its stuck text forward and the next
