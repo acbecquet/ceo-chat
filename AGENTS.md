@@ -42,9 +42,10 @@ streaming TTS. Decision-ready plan:
 ## firstmate injection gotchas (CONFIRMED, claude CLI v2.1.x)
 - `fm-send.sh` gives **false-negative exit codes** ("Enter swallowed; text left in
   composer") even when the submit lands and the agent replies. **Verify via
-  composer-cleared / a new transcript turn, NOT fm-send's exit code.** Never blind-retry: a
-  swallowed Enter leaves text in the composer, so clear it before any re-send to avoid
-  double-submission. (Worth an upstream firstmate `FM_COMPOSER_IDLE_RE` tune for claude 2.1.x.)
+  composer-cleared / a new transcript turn, NOT fm-send's exit code.** Never retry by
+  RETYPING: a swallowed Enter leaves the text in the composer, so recover by pressing
+  Enter again - retyping duplicates the message (Phase 12.1's Enter-only invariant).
+  (Worth an upstream firstmate `FM_COMPOSER_IDLE_RE` tune for claude 2.1.x.)
 - `claude --dangerously-skip-permissions` does **not** skip the one-time "trust this folder"
   dialog for a fresh cwd — accept it in-band (Enter on "Yes, I trust") or the harness never
   reaches the composer / writes no transcript.
@@ -91,7 +92,8 @@ streaming TTS. Decision-ready plan:
   reference the harness asserts; `--live`/product use anthropic-api or claude-cli.
 - **Reply latch / fm-send / tail are injectable** so regressions test them deterministically:
   `transcript/reply.ts#waitForReply` (readSays/isIdle/now/sleep injected),
-  `session/session.ts#verifiedSubmit` (sendOnce/holdsText/clear/sleep injected).
+  `session/session.ts#verifiedSubmit` (typeAndSubmit/submitEnter/readComposer/clear/
+  sleep injected - the Phase 12.1 shape).
 - **Broker safety:** owns a dedicated `ceo-chat` tmux session in a temp cwd, refuses to
   start if one exists, tears down on SIGINT/SIGTERM. `--mock`/`CEOCHAT_MOCK=1` forces
   the fully-offline path (mock TTS + mock speak) even when creds exist.
@@ -848,8 +850,10 @@ byte-exactly with a mock pane.
   TEXT, so "check PR #15" is never truncated) and join it with its continuation rows. A
   claude ghost SUGGESTION reads as an EMPTY box (not pending human input), a truecolour
   payload's "2" is never mistaken for dim, and conversation rows above the box are never
-  composer content. This is the reader idempotence uses to tell "our stuck text" /
-  "empty" / "human text" apart.
+  composer content. A GLYPH-LESS capture that is just claude's busy footer ("esc to
+  interrupt" / "Working...") reads as EMPTY too, but POST-GLYPH text mentioning those
+  words is genuine composer input, never blanked. This is the reader idempotence uses
+  to tell "our stuck text" / "empty" / "human text" apart.
   `composerMatchesLine` needs STRONG evidence for a SHORT line: a line of >= 16
   normalized chars matches on its first-16-char head (a wrapped prompt's head is always
   in the joined content), but a shorter line - the raw yes/no/ok confirmations the D4

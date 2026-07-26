@@ -375,7 +375,7 @@ It covers:
 | Group | What it asserts |
 |---|---|
 | **Legs** | secrets loader · transcript JSONL normalize · speakability wiring · **Gemini backend (selection precedence, request shape incl. `thinkingBudget:0`, fail-safe fallback; faked HTTP)** · MiniMax WS protocol (auth/query/hex/WAV) · **voice clone (REST upload + register against the mock server, voice_id rules, base_resp errors, `MINIMAX_VOICE_ID` → synth `voice_setting`; `validate:live` adds a read-only `get_voice` auth probe, no credits)** · full `runPipeline` e2e · **web server (serves the page + brokers the WS pipeline contract)** · **attach mode (`CEOCHAT_TARGET` env resolution, pane mirror + cwd-derivation, non-ownership; PENDING without tmux)** |
-| **Regressions** | the 3 fixed phase-0 bugs (below) + fm-send false-negative handling |
+| **Regressions** | the 3 fixed phase-0 bugs (below) + fm-send false-negative handling + **steer inject is idempotent + Enter-only** (a superseding steer re-run clears our own unsubmitted prompt before typing - never a human's - and a swallowed Enter is recovered by pressing Enter again, never retyping, so the message is never duplicated; incl. the dim-ghost/border-aware composer reader units) |
 | **Streaming & robustness** | prompt-anchored transcript tap (ignores concurrent sessions in a shared project dir) · incremental speakable units (audio starts mid-turn) · `runStreamingPipeline` emits chunks before completion + aborts on barge-in · benign-modal auto-dismiss · web progressive chunks + `notice` + reconnect replay |
 | **Speakability drift** | root cause (sentence fragments lose context, topic blocks keep it) · `runStreamingPipeline` summarizes blocks with the reply-so-far as context · mock-contract summaries cover every topic, name the recommended option, strip paths/URLs/PIDs (real reply-shape fixtures); `validate:live` adds a real-Gemini quality report (PENDING, never red) |
 | **Edge cases** | speakability drops code/paths/URLs & keeps questions/decisions · confirmation flow for consequential actions · long-op / "thinking" handling |
@@ -496,7 +496,7 @@ bin/
   text-captain.sh          proactively text the captain via /text/notify (npm run text-captain)
 src/
   config/secrets.ts        secrets loader (outside-repo, gitignored)
-  session/session.ts       attach to a target session OR spawn a throwaway; fm-send + pane mirror + benign-modal dismiss
+  session/session.ts       attach to a target session OR spawn a throwaway; idempotent Enter-only fm-send inject (dim-ghost composer reader) + pane mirror + benign-modal dismiss
   transcript/transcript.ts JSONL tap (normalize/parse/tail; prompt-anchored resolution)
   transcript/reply.ts      reply-wait latch + incremental streamReply (injectable, regression-guarded)
   speakability/            rewrite-for-the-ear (gemini | anthropic-api | claude-cli | mock)
